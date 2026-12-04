@@ -1,0 +1,24 @@
+# Ambiente virtual e segredos
+.venv/
+.env
+.env.*
+!.env.example
+
+# Cache Python e testes
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Notebooks, logs e dados grandes locais
+*.ipynb
+.ipynb_checkpoints/
+*.log
+*.dump
+*.nc
+data/raw/
+data/processed/
+
+# Arquivos de saída (terminal)
+*.out
