@@ -6,6 +6,7 @@ import pandas as pd
 
 from climate_db.validation import (
     filter_all_null_climate_rows,
+    filter_non_gregorian_calendar_rows,
     validate_municipal_dataframe,
 )
 
@@ -78,3 +79,57 @@ def test_detects_unknown_ibge_code() -> None:
 
     assert report.has_errors
     assert any(i.rule == "unknown_ibge_code" for i in report.errors)
+
+
+def test_filter_non_gregorian_calendar_rows_360_day() -> None:
+    # Caso 1: data_calendario preserva 02-29 / 02-30 divergindo de data_ref
+    df = pd.DataFrame(
+        {
+            "codigo_ibge": [3170701, 3170701, 3170701],
+            "data_ref": ["1961-02-28", "1961-02-28", "1961-02-28"],
+            "data_calendario": ["1961-02-28", "1961-02-29", "1961-02-30"],
+            "pr_mm": [1.0, 2.0, 3.0],
+        }
+    )
+    filtered, dropped = filter_non_gregorian_calendar_rows(df, calendar_type="360_day")
+    assert dropped == 2
+    assert len(filtered) == 1
+    assert filtered.iloc[0]["data_calendario"] == "1961-02-28"
+
+    # Caso 2: rollover de 02-29/02-30 para 03-01/03-02 (HadGEM3-GC31-MM)
+    df_roll = pd.DataFrame(
+        {
+            "codigo_ibge": [3170701, 3170701, 3170701, 3170701],
+            "data_ref": ["1961-03-01", "1961-03-02", "1961-03-01", "1961-03-02"],
+            "data_calendario": ["1961-03-01", "1961-03-02", "1961-03-01", "1961-03-02"],
+            "pr_mm": [6.5, 14.0, 16.1, 9.8],  # 6.5/14.0 = rollover; 16.1/9.8 = reais 01-02/mar
+        }
+    )
+    filtered_roll, dropped_roll = filter_non_gregorian_calendar_rows(
+        df_roll, calendar_type="360_day"
+    )
+    assert dropped_roll == 2
+    assert filtered_roll["pr_mm"].tolist() == [16.1, 9.8]
+
+    # Sem calendar_type='360_day', rollover não é removido silenciosamente
+    untouched, dropped_none = filter_non_gregorian_calendar_rows(df_roll, calendar_type=None)
+    assert dropped_none == 0
+    assert len(untouched) == 4
+
+
+def test_pr_only_model_passes_validation() -> None:
+    df = pd.DataFrame(
+        {
+            "codigo_ibge": [3170701, 3170701],
+            "data_ref": ["1961-01-01", "1961-01-02"],
+            "pr_mm": [10.5, 0.0],
+            "tmax_c": [pd.NA, pd.NA],
+            "tmin_c": [pd.NA, pd.NA],
+            "eto_mm": [pd.NA, pd.NA],
+            "rh_pct": [pd.NA, pd.NA],
+            "rs_mj_m2": [pd.NA, pd.NA],
+            "u2_m_s": [pd.NA, pd.NA],
+        }
+    )
+    report = validate_municipal_dataframe(df, "cmcc_pr_only", valid_ibge_codes={3170701})
+    assert not report.has_errors
