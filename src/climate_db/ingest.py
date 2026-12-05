@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import pandas as pd
+import pyarrow.parquet as pq
 from sqlalchemy import Engine, text
 
 from climate_db.config import (
@@ -23,6 +24,7 @@ from climate_db.db import copy_upsert_dataframe, create_db_engine, record_ingest
 from climate_db.validation import (
     DataValidationError,
     filter_all_null_climate_rows,
+    filter_non_gregorian_calendar_rows,
     validate_municipal_dataframe,
 )
 
@@ -34,15 +36,19 @@ def _extract_year(path: Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _get_dataset_id(engine: Engine, dataset_codigo: str) -> int:
+def _get_dataset_info(engine: Engine, dataset_codigo: str) -> tuple[int, str | None]:
+    """Retorna (id_dataset, calendario_origem) a partir de dataset_climatico."""
     with engine.connect() as conn:
         row = conn.execute(
-            text("SELECT id_dataset FROM dataset_climatico WHERE codigo = :c"),
+            text(
+                "SELECT id_dataset, metadados->>'calendario_origem' "
+                "FROM dataset_climatico WHERE codigo = :c"
+            ),
             {"c": dataset_codigo},
         ).fetchone()
     if row is None:
         raise ValueError(f"Dataset '{dataset_codigo}' não encontrado em dataset_climatico.")
-    return int(row[0])
+    return int(row[0]), (str(row[1]) if row[1] is not None else None)
 
 
 def _get_valid_ibge_codes(engine: Engine) -> set[int]:
@@ -71,26 +77,36 @@ def ingest_parquet_file(
     dataset_codigo: str,
     valid_ibge_codes: set[int],
     mode: Literal["sample", "full"],
+    calendar_type: str | None = None,
     on_validation_error: Literal["strict", "warn"] = "strict",
     chunk_size: int = 200_000,
 ) -> int:
     """Lê, limpa, valida e carrega um arquivo Parquet municipal via COPY + UPSERT."""
     started = time.perf_counter()
 
-    # Lê apenas as colunas necessárias (ignora strings repetidas de nome/UF)
-    df = pd.read_parquet(parquet_path, columns=list(PARQUET_COLUMN_MAP.keys()))
+        # Lê dinamicamente apenas as colunas úteis presentes no arquivo (suporta todos os schemas)
+    available_cols = pq.ParquetFile(parquet_path).schema_arrow.names
+    cols_to_read = [c for c in available_cols if c in PARQUET_COLUMN_MAP]
+    df = pd.read_parquet(parquet_path, columns=cols_to_read)
     rows_read = len(df)
 
     df = df.rename(columns=PARQUET_COLUMN_MAP)
     df["codigo_ibge"] = pd.to_numeric(df["codigo_ibge"], errors="coerce").astype("Int64")
     df["data_ref"] = pd.to_datetime(df["data_ref"], errors="coerce").dt.strftime("%Y-%m-%d")
-    for col in CLIMATE_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="coerce").round(2)
 
-    # Descarta linhas onde TODAS as 7 variáveis climáticas são NULL (ex.: Noronha e Bombinhas)
+    for col in CLIMATE_COLUMNS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").round(2)
+        else:
+            df[col] = pd.NA
+
+    # 1. Remove dias inexistentes no calendário gregoriano (ex.: calendário 360_day)
+    df, dropped_calendar = filter_non_gregorian_calendar_rows(df, calendar_type=calendar_type)
+
+    # 2. Remove linhas onde TODAS as variáveis climáticas são NULL (ex.: Noronha/Bombinhas)
     df, dropped_nulls = filter_all_null_climate_rows(df)
 
-    # Validação pré-carga (pre-load gate)
+    # 3. Validação pré-carga (pre-load gate)
     report = validate_municipal_dataframe(
         df,
         source_name=parquet_path.name,
@@ -98,6 +114,10 @@ def ingest_parquet_file(
     )
     if report.issues:
         LOGGER.warning("\n%s", report.format_summary())
+
+    detalhes = report.to_dict()
+    if dropped_calendar > 0:
+        detalhes["linhas_descartadas_calendario"] = dropped_calendar
 
     if report.has_errors and on_validation_error == "strict":
         record_ingestion_log(
@@ -110,7 +130,7 @@ def ingest_parquet_file(
             linhas_carregadas=0,
             alertas_validacao=len(report.issues),
             status="falha",
-            detalhes=report.to_dict(),
+            detalhes=detalhes,
             duracao_segundos=time.perf_counter() - started,
         )
         raise DataValidationError(report)
@@ -140,13 +160,14 @@ def ingest_parquet_file(
         linhas_carregadas=loaded,
         alertas_validacao=len(report.issues),
         status=status,
-        detalhes=report.to_dict(),
+        detalhes=detalhes,
         duracao_segundos=elapsed,
     )
     LOGGER.info(
-        "%s | lidas=%d | descartadas_nulas=%d | carregadas=%d | tempo=%.2fs",
+        "%s | lidas=%d | descartadas_cal=%d | descartadas_nulas=%d | carregadas=%d | tempo=%.2fs",
         parquet_path.name,
         rows_read,
+        dropped_calendar,
         dropped_nulls,
         loaded,
         elapsed,
@@ -156,6 +177,7 @@ def ingest_parquet_file(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pipeline de ingestão climática municipal.")
+    parser.add_argument("--input-dir", type=Path, default=None)
     parser.add_argument("--mode", choices=["sample", "full"], default="sample")
     parser.add_argument("--dataset", default="br-dwgd")
     parser.add_argument("--year-start", type=int, default=None)
@@ -172,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cfg = get_database_config(mode=args.mode)
-    parquet_dir = get_municipal_parquet_dir(args.mode)
+    parquet_dir = args.input_dir or get_municipal_parquet_dir(args.mode, args.dataset)
     arquivos = sorted(parquet_dir.glob("*.parquet"))
     if not arquivos:
         raise FileNotFoundError(f"Nenhum .parquet encontrado em {parquet_dir}")
@@ -199,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = create_db_engine(cfg)
     try:
-        id_dataset = _get_dataset_id(engine, args.dataset)
+        id_dataset, calendar_type = _get_dataset_info(engine, args.dataset)
         valid_codes = _get_valid_ibge_codes(engine)
         already_loaded = _get_loaded_files(engine, args.dataset) if args.skip_already_loaded else set()
 
@@ -216,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
                 dataset_codigo=args.dataset,
                 valid_ibge_codes=valid_codes,
                 mode=args.mode,
+                calendar_type=calendar_type,
                 on_validation_error=args.on_validation_error,
                 chunk_size=args.chunk_size,
             )

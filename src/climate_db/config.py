@@ -29,8 +29,24 @@ CLIMATE_COLUMNS: tuple[str, ...] = (
     "u2_m_s",
 )
 
-# Schema dos Parquets do BR-DWGD (geobr)
+# Subpastas oficiais dos 11 modelos CMIP6 historical
+CMIP6_HISTORICAL_MODELS: dict[str, str] = {
+    "cmip6-historical-mm-ensemble": "MM-ENSEMBLE",
+    "cmip6-historical-bcc-esm1": "BCC-ESM1",
+    "cmip6-historical-cmcc-cm2-sr5": "CMCC-CM2-SR5",
+    "cmip6-historical-cmcc-esm2": "CMCC-ESM2",
+    "cmip6-historical-gfdl-esm4": "GFDL-ESM4",
+    "cmip6-historical-hadgem3-gc31-mm": "HadGEM3-GC31-MM",
+    "cmip6-historical-inm-cm4-8": "INM-CM4-8",
+    "cmip6-historical-ipsl-cm6a-lr": "IPSL-CM6A-LR",
+    "cmip6-historical-miroc6": "MIROC6",
+    "cmip6-historical-mpi-esm1-2-hr": "MPI-ESM1-2-HR",
+    "cmip6-historical-mri-esm2-0": "MRI-ESM2-0",
+}
+
+# Mapeamento unificado aceitando tanto schema BR-DWGD quanto schema CMIP6
 PARQUET_COLUMN_MAP: dict[str, str] = {
+    # BR-DWGD
     "MUNICIPALITY_CODE": "codigo_ibge",
     "DATE": "data_ref",
     "PREC": "pr_mm",
@@ -40,6 +56,17 @@ PARQUET_COLUMN_MAP: dict[str, str] = {
     "RH": "rh_pct",
     "RS": "rs_mj_m2",
     "U2": "u2_m_s",
+    # CMIP6 (climate-gridded-pipelines)
+    "codigo_ibge": "codigo_ibge",
+    "data_ref": "data_ref",
+    "data_calendario": "data_calendario",
+    "pr_mm": "pr_mm",
+    "tmax_c": "tmax_c",
+    "tmin_c": "tmin_c",
+    "eto_mm": "eto_mm",
+    "rh_pct": "rh_pct",
+    "rs_mj_m2": "rs_mj_m2",
+    "u2_m_s": "u2_m_s",
 }
 
 @dataclass(frozen=True)
@@ -101,7 +128,22 @@ def get_database_config(
     )
 
 
-def get_municipal_parquet_dir(mode: Literal["sample", "full"]) -> Path:
-    if mode == "sample":
-        return SAMPLE_DIR
-    return Path(os.environ["BR_DWGD_MUNICIPAL_DIR"])
+def get_municipal_parquet_dir(
+    mode: Literal["sample", "full"],
+    dataset_codigo: str = "br-dwgd",
+) -> Path:
+    if dataset_codigo == "br-dwgd":
+        if mode == "sample":
+            return SAMPLE_DIR
+        return Path(os.environ["BR_DWGD_MUNICIPAL_DIR"])
+
+    if dataset_codigo in CMIP6_HISTORICAL_MODELS:
+        subfolder = CMIP6_HISTORICAL_MODELS[dataset_codigo]
+        if mode == "sample":
+            return SAMPLE_DIR / "cmip6-historical" / subfolder
+        return Path(os.environ["CMIP6_HISTORICAL_MUNICIPAL_DIR"]) / subfolder
+
+    raise ValueError(
+        f"Dataset '{dataset_codigo}' sem diretório configurado em config.py. "
+        "Informe --input-dir manualmente ou cadastre-o em config.py."
+    )

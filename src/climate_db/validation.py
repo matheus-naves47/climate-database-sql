@@ -96,6 +96,42 @@ def filter_all_null_climate_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         return df, 0
     return df.loc[~all_null_mask].copy(), dropped
 
+def filter_non_gregorian_calendar_rows(
+    df: pd.DataFrame,
+    *,
+    calendar_type: str | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Descarta dias inexistentes no calendário gregoriano (ex.: 02-29 não-bissexto e 02-30).
+
+    Cobre dois formatos de saída de modelos com calendário 360_day (ex.: HadGEM3-GC31-MM):
+    1. `data_calendario` preservando 'YYYY-02-29'/'YYYY-02-30' divergindo de `data_ref`.
+    2. Rollover de '02-29'/'02-30' para '03-01'/'03-02' (quando `calendar_type == '360_day'`),
+       descartando apenas a primeira ocorrência (rollover) e preservando os reais 01/mar e 02/mar.
+    """
+    dropped_total = 0
+    out = df
+
+    if "data_calendario" in out.columns:
+        cal_str = out["data_calendario"].astype(str).str.slice(0, 10)
+        non_gregorian_mask = out["data_calendario"].notna() & (cal_str != out["data_ref"])
+        dropped_explicit = int(non_gregorian_mask.sum())
+        if dropped_explicit > 0:
+            out = out.loc[~non_gregorian_mask].copy()
+            dropped_total += dropped_explicit
+
+    if calendar_type == "360_day" and "codigo_ibge" in out.columns and "data_ref" in out.columns:
+        mm_dd = out["data_ref"].astype(str).str.slice(5, 10)
+        is_mar_rollover_window = mm_dd.isin(("03-01", "03-02"))
+        # keep="last" descarta a primeira ocorrência (rollover de 02-29/02-30) e mantém o real 03-01/03-02
+        dup_rollover = is_mar_rollover_window & out.duplicated(
+            subset=["codigo_ibge", "data_ref"], keep="last"
+        )
+        dropped_rollover = int(dup_rollover.sum())
+        if dropped_rollover > 0:
+            out = out.loc[~dup_rollover].copy()
+            dropped_total += dropped_rollover
+
+    return out, dropped_total
 
 def validate_municipal_dataframe(
     df: pd.DataFrame,
